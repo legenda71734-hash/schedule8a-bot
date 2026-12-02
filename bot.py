@@ -214,6 +214,11 @@ def initial_offset():
     if offset is not None:
         return offset
 
+    if os.environ.get("PROCESS_PENDING") == "1":
+        save_offset(0)
+        log.info("Starting from offset 0 to process pending updates")
+        return 0
+
     # First launch: do not resend the file to old messages.
     result = api_json("getUpdates", {"offset": -1, "limit": 1, "timeout": 0})
     updates = result.get("result", [])
