@@ -60,6 +60,24 @@ GAME_MIN = 1
 GAME_MAX = 10
 GAME_TRIES = 4
 
+FARM_VERSION = "v1"
+FARM_START_BTC = 100
+FARM_START_GPUS = 1
+FARM_START_PSUS = 1
+FARM_GPU_PER_PSU = 2
+FARM_BTC_PER_GPU_PER_SEC = 10
+FARM_GPU_BASE_COST = 50
+FARM_PSU_BASE_COST = 120
+FARM_GPU_GROWTH = 1.25
+FARM_PSU_GROWTH = 1.35
+FARM_MAX_COST = 10 ** 12
+FARM_FIELDS = ("btc", "gpus", "psus", "last", "k3", "k7", "ph")
+FARM_KEYS = (
+    ("k3", "SigaraClient 3d", 2500),
+    ("k7", "SigaraClient 7d", 5000),
+    ("ph", "Phobia 3d", 4000),
+)
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)s  %(message)s",
@@ -205,6 +223,169 @@ def start_game(chat_id, reply_to_message_id=None, edit_message_id=None):
     return round_id
 
 
+BASE36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def to_base36(value):
+    value = int(value)
+    if value < 0:
+        raise ValueError("negative")
+    if value == 0:
+        return "0"
+    digits = []
+    while value:
+        value, remainder = divmod(value, 36)
+        digits.append(BASE36_DIGITS[remainder])
+    return "".join(reversed(digits))
+
+
+def format_number(value):
+    return "{:,}".format(int(value)).replace(",", " ")
+
+
+def new_farm_state():
+    return {
+        "btc": FARM_START_BTC,
+        "gpus": FARM_START_GPUS,
+        "psus": FARM_START_PSUS,
+        "last": int(time.time()),
+        "k3": 0,
+        "k7": 0,
+        "ph": 0,
+    }
+
+
+def encode_farm_state(state):
+    parts = [FARM_VERSION]
+    parts.extend(to_base36(state[field]) for field in FARM_FIELDS)
+    return ".".join(parts)
+
+
+def decode_farm_state(raw):
+    parts = raw.split(".")
+    if len(parts) != len(FARM_FIELDS) + 1 or parts[0] != FARM_VERSION:
+        return None
+    try:
+        state = {
+            field: int(parts[index + 1], 36)
+            for index, field in enumerate(FARM_FIELDS)
+        }
+    except ValueError:
+        return None
+    if any(value < 0 for value in state.values()):
+        return None
+    return state
+
+
+def farm_capacity(state):
+    return state["psus"] * FARM_GPU_PER_PSU
+
+
+def farm_income(state):
+    return state["gpus"] * FARM_BTC_PER_GPU_PER_SEC
+
+
+def farm_cost(base, growth, count):
+    try:
+        value = int(base * (growth ** count) + 0.5)
+    except OverflowError:
+        value = FARM_MAX_COST
+    return min(value, FARM_MAX_COST)
+
+
+def farm_gpu_cost(gpus):
+    return farm_cost(FARM_GPU_BASE_COST, FARM_GPU_GROWTH, gpus)
+
+
+def farm_psu_cost(psus):
+    return farm_cost(FARM_PSU_BASE_COST, FARM_PSU_GROWTH, psus)
+
+
+def collect_farm_income(state):
+    now = int(time.time())
+    last = int(state.get("last", now))
+    elapsed = max(0, now - last)
+    state["btc"] += elapsed * farm_income(state)
+    state["last"] = now
+
+
+def farm_text(state, notice=None):
+    lines = [
+        "💰 Биткоин-ферма",
+        "",
+        "Баланс: {} BTC".format(format_number(state["btc"])),
+        "Доход: {} BTC/сек".format(format_number(farm_income(state))),
+        "🖥 Видеокарты: {} / {}".format(state["gpus"], farm_capacity(state)),
+        "🔌 Блоки питания: {}".format(state["psus"]),
+        "",
+        "🔑 Ключи (виртуальные):",
+        "• SigaraClient 3d ×{}".format(state["k3"]),
+        "• SigaraClient 7d ×{}".format(state["k7"]),
+        "• Phobia 3d ×{}".format(state["ph"]),
+        "",
+        "GPU приносят BTC. БП дают слоты для GPU.",
+        "💾 Прогресс сохраняется в этом сообщении.",
+    ]
+    if notice:
+        lines.extend(["", notice])
+    return "\n".join(lines)
+
+
+def farm_callback_data(state, action):
+    return "f|{}|{}".format(encode_farm_state(state), action)
+
+
+def farm_keyboard(state):
+    gpu_cost = farm_gpu_cost(state["gpus"])
+    psu_cost = farm_psu_cost(state["psus"])
+    rows = [
+        [
+            {
+                "text": "🖥 GPU · {} BTC".format(format_number(gpu_cost)),
+                "callback_data": farm_callback_data(state, "gpu"),
+            },
+            {
+                "text": "🔌 БП · {} BTC".format(format_number(psu_cost)),
+                "callback_data": farm_callback_data(state, "psu"),
+            },
+        ],
+        [
+            {
+                "text": "🔄 Обновить",
+                "callback_data": farm_callback_data(state, "refresh"),
+            }
+        ],
+    ]
+    for code, name, price in FARM_KEYS:
+        rows.append(
+            [
+                {
+                    "text": "🔑 {} · {} BTC".format(name, format_number(price)),
+                    "callback_data": farm_callback_data(state, code),
+                }
+            ]
+        )
+    rows.append(
+        [
+            {
+                "text": "🆕 Новая ферма",
+                "callback_data": farm_callback_data(state, "new"),
+            }
+        ]
+    )
+    return {"inline_keyboard": rows}
+
+
+def start_farm(chat_id, reply_to_message_id=None, edit_message_id=None):
+    state = new_farm_state()
+    text = farm_text(state)
+    keyboard = farm_keyboard(state)
+    if edit_message_id is not None:
+        edit_message_text(chat_id, edit_message_id, text, keyboard)
+    else:
+        send_message(chat_id, text, reply_to_message_id, keyboard)
+
+
 def send_document(chat_id, reply_to_message_id=None):
     if not APK_FILE.exists():
         raise FileNotFoundError("APK not found: {}".format(APK_FILE))
@@ -320,6 +501,14 @@ def is_game_command(text):
     first = text.strip().split(maxsplit=1)[0]
     command = first.split("@", 1)[0].lower()
     return command == "/game"
+
+
+def is_guess_command(text):
+    if not text:
+        return False
+    first = text.strip().split(maxsplit=1)[0]
+    command = first.split("@", 1)[0].lower()
+    return command == "/guess"
 
 
 def send_files(chat_id, reply_to_message_id, who):
@@ -457,6 +646,104 @@ def handle_game_callback(callback):
     reply("Не угадал")
 
 
+def handle_farm_callback(callback):
+    callback_id = callback.get("id")
+    message = callback.get("message") or {}
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    message_id = message.get("message_id")
+    parts = (callback.get("data") or "").split("|")
+
+    user = callback.get("from", {})
+    name = " ".join(
+        part for part in (user.get("first_name"), user.get("last_name")) if part
+    ).strip()
+    username = user.get("username")
+    who = name or "без имени"
+    if username:
+        who += " (@{})".format(username)
+
+    def reply(text):
+        if callback_id:
+            try:
+                answer_callback_query(callback_id, text)
+            except Exception as exc:
+                log.warning("answerCallbackQuery failed: %s", exc)
+
+    def show(state, notice=None):
+        if chat_id is None or message_id is None:
+            return
+        try:
+            edit_message_text(
+                chat_id,
+                message_id,
+                farm_text(state, notice),
+                farm_keyboard(state),
+            )
+        except Exception as exc:
+            if "message is not modified" not in str(exc).lower():
+                log.warning("Farm message edit failed for chat_id=%s: %s", chat_id, exc)
+
+    if len(parts) != 3 or parts[0] != "f":
+        reply("Неизвестная кнопка")
+        return
+
+    state = decode_farm_state(parts[1])
+    if state is None:
+        reply("Игра устарела. Запусти /game.")
+        return
+
+    action = parts[2]
+    collect_farm_income(state)
+    notice = None
+
+    if action == "gpu":
+        cost = farm_gpu_cost(state["gpus"])
+        if state["gpus"] >= farm_capacity(state):
+            notice = "⚠️ Нет свободных слотов. Сначала купи блок питания."
+        elif state["btc"] < cost:
+            notice = "❌ Не хватает BTC. GPU стоит {} BTC.".format(format_number(cost))
+        else:
+            state["btc"] -= cost
+            state["gpus"] += 1
+            notice = "✅ Куплена видеокарта. +{} BTC/сек.".format(
+                format_number(FARM_BTC_PER_GPU_PER_SEC)
+            )
+    elif action == "psu":
+        cost = farm_psu_cost(state["psus"])
+        if state["btc"] < cost:
+            notice = "❌ Не хватает BTC. БП стоит {} BTC.".format(format_number(cost))
+        else:
+            state["btc"] -= cost
+            state["psus"] += 1
+            notice = "✅ Куплен блок питания. Слотов для GPU: {}.".format(
+                farm_capacity(state)
+            )
+    elif action == "refresh":
+        notice = "🔄 Доход собран."
+    elif action == "new":
+        state = new_farm_state()
+        notice = "🆕 Новая ферма запущена."
+    else:
+        key = next((item for item in FARM_KEYS if item[0] == action), None)
+        if key is None:
+            reply("Неизвестная кнопка")
+            return
+        code, key_name, price = key
+        if state["btc"] < price:
+            notice = "❌ Не хватает BTC. {} стоит {} BTC.".format(
+                key_name, format_number(price)
+            )
+        else:
+            state["btc"] -= price
+            state[code] += 1
+            notice = "✅ Куплен ключ {}.".format(key_name)
+
+    log.info("Farm action %s from %s, chat_id=%s", action, who, chat_id)
+    show(state, notice)
+    reply(notice)
+
+
 def handle_update(update):
     """Stateless: /start asks for the password, the password itself sends files.
 
@@ -465,7 +752,18 @@ def handle_update(update):
     """
     callback = update.get("callback_query")
     if callback:
-        handle_game_callback(callback)
+        data = callback.get("data") or ""
+        if data.startswith("f|"):
+            handle_farm_callback(callback)
+        elif data.startswith("g|"):
+            handle_game_callback(callback)
+        else:
+            callback_id = callback.get("id")
+            if callback_id:
+                try:
+                    answer_callback_query(callback_id, "Неизвестная кнопка")
+                except Exception as exc:
+                    log.warning("answerCallbackQuery failed: %s", exc)
         return
 
     message = update.get("message")
@@ -493,7 +791,8 @@ def handle_update(update):
             send_message(
                 chat_id,
                 "🔐 Введите пароль для получения файла.\n\n"
-                "🎮 Мини-игра «Угадай число»: /game",
+                "💰 Биткоин-ферма: /game\n"
+                "🎯 Угадай число: /guess",
                 message.get("message_id"),
             )
         except Exception as exc:
@@ -501,7 +800,15 @@ def handle_update(update):
         return
 
     if is_game_command(text):
-        log.info("/game from %s, chat_id=%s", who, chat_id)
+        log.info("/game (farm) from %s, chat_id=%s", who, chat_id)
+        try:
+            start_farm(chat_id, message.get("message_id"))
+        except Exception as exc:
+            log.warning("Farm start failed for chat_id=%s: %s", chat_id, exc)
+        return
+
+    if is_guess_command(text):
+        log.info("/guess from %s, chat_id=%s", who, chat_id)
         try:
             start_game(chat_id, message.get("message_id"))
         except Exception as exc:
