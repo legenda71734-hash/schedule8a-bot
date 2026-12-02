@@ -14,6 +14,7 @@ import http.server
 import json
 import logging
 import os
+import random
 import socket
 import sys
 import threading
@@ -54,6 +55,10 @@ TUTORIAL = (
 POLL_TIMEOUT = 30
 COOLDOWN_SECONDS = 3
 LAST_SENT = {}
+
+GAME_MIN = 1
+GAME_MAX = 10
+GAME_TRIES = 4
 
 logging.basicConfig(
     level=logging.INFO,
@@ -116,7 +121,7 @@ def api_json(method, payload=None, timeout=45):
     return result
 
 
-def send_message(chat_id, text, reply_to_message_id=None):
+def send_message(chat_id, text, reply_to_message_id=None, reply_markup=None):
     payload = {
         "chat_id": chat_id,
         "text": text,
@@ -124,7 +129,80 @@ def send_message(chat_id, text, reply_to_message_id=None):
     }
     if reply_to_message_id:
         payload["reply_to_message_id"] = reply_to_message_id
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
     return api_json("sendMessage", payload)
+
+
+def edit_message_text(chat_id, message_id, text, reply_markup=None):
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    return api_json("editMessageText", payload)
+
+
+def answer_callback_query(callback_query_id, text=None):
+    payload = {"callback_query_id": callback_query_id}
+    if text:
+        payload["text"] = text
+    return api_json("answerCallbackQuery", payload)
+
+
+def tries_word(count):
+    if count % 10 == 1 and count % 100 != 11:
+        return "попытка"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return "попытки"
+    return "попыток"
+
+
+def game_keyboard(secret, tries_left, guessed_mask, round_id):
+    rows = []
+    row = []
+    for number in range(GAME_MIN, GAME_MAX + 1):
+        if guessed_mask & (1 << (number - GAME_MIN)):
+            continue
+        row.append(
+            {
+                "text": str(number),
+                "callback_data": "g|{}|{}|{}|{}|{}".format(
+                    secret, tries_left, guessed_mask, number, round_id
+                ),
+            }
+        )
+        if len(row) == 5:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+
+    rows.append([{"text": "🎲 Новая игра", "callback_data": "g|new"}])
+    return {"inline_keyboard": rows}
+
+
+def game_again_keyboard():
+    return {"inline_keyboard": [[{"text": "🎲 Играть снова", "callback_data": "g|new"}]]}
+
+
+def start_game(chat_id, reply_to_message_id=None, edit_message_id=None):
+    secret = random.randint(GAME_MIN, GAME_MAX)
+    round_id = random.randint(100000, 999999)
+    text = (
+        "🎮 Мини-игра «Угадай число»\n\n"
+        "Я загадал число от {} до {}. У тебя {} {}.\n"
+        "Выбирай число на кнопках ниже."
+    ).format(GAME_MIN, GAME_MAX, GAME_TRIES, tries_word(GAME_TRIES))
+    keyboard = game_keyboard(secret, GAME_TRIES, 0, round_id)
+    if edit_message_id is not None:
+        edit_message_text(chat_id, edit_message_id, text, keyboard)
+    else:
+        send_message(chat_id, text, reply_to_message_id, keyboard)
+    return round_id
 
 
 def send_document(chat_id, reply_to_message_id=None):
@@ -183,7 +261,7 @@ def get_updates(offset):
     payload = {
         "timeout": POLL_TIMEOUT,
         "limit": 100,
-        "allowed_updates": ["message"],
+        "allowed_updates": ["message", "callback_query"],
     }
     if offset is not None:
         payload["offset"] = offset
@@ -236,6 +314,14 @@ def is_start_command(text):
     return command == "/start"
 
 
+def is_game_command(text):
+    if not text:
+        return False
+    first = text.strip().split(maxsplit=1)[0]
+    command = first.split("@", 1)[0].lower()
+    return command == "/game"
+
+
 def send_files(chat_id, reply_to_message_id, who):
     now = time.time()
     if now - LAST_SENT.get(chat_id, 0) < COOLDOWN_SECONDS:
@@ -266,12 +352,122 @@ def send_files(chat_id, reply_to_message_id, who):
     log.info("APK sent to chat_id=%s", chat_id)
 
 
+def handle_game_callback(callback):
+    callback_id = callback.get("id")
+    message = callback.get("message") or {}
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    message_id = message.get("message_id")
+    parts = (callback.get("data") or "").split("|")
+
+    user = callback.get("from", {})
+    name = " ".join(
+        part for part in (user.get("first_name"), user.get("last_name")) if part
+    ).strip()
+    username = user.get("username")
+    who = name or "без имени"
+    if username:
+        who += " (@{})".format(username)
+
+    def reply(text):
+        if callback_id:
+            try:
+                answer_callback_query(callback_id, text)
+            except Exception as exc:
+                log.warning("answerCallbackQuery failed: %s", exc)
+
+    def show(text, keyboard):
+        if chat_id is None or message_id is None:
+            return
+        try:
+            edit_message_text(chat_id, message_id, text, keyboard)
+        except Exception as exc:
+            log.warning("Game message edit failed for chat_id=%s: %s", chat_id, exc)
+
+    if len(parts) < 2 or parts[0] != "g":
+        reply("Неизвестная кнопка")
+        return
+
+    if parts[1] == "new":
+        log.info("New game for %s, chat_id=%s", who, chat_id)
+        try:
+            if chat_id is not None and message_id is not None:
+                start_game(chat_id, edit_message_id=message_id)
+        except Exception as exc:
+            log.warning("New game failed for chat_id=%s: %s", chat_id, exc)
+        reply("Новая игра!")
+        return
+
+    if len(parts) not in (5, 6):
+        reply("Неизвестная кнопка")
+        return
+
+    try:
+        secret, tries_left, guessed_mask, guess = (int(value) for value in parts[1:5])
+        round_id = int(parts[5]) if len(parts) == 6 else 0
+    except ValueError:
+        reply("Неизвестная кнопка")
+        return
+
+    if not (
+        GAME_MIN <= secret <= GAME_MAX
+        and GAME_MIN <= guess <= GAME_MAX
+        and 0 < tries_left <= GAME_TRIES
+    ):
+        reply("Неизвестная кнопка")
+        return
+
+    log.info(
+        "Game guess from %s, chat_id=%s: %s (secret=%s, left=%s)",
+        who,
+        chat_id,
+        guess,
+        secret,
+        tries_left,
+    )
+
+    if guess == secret:
+        show(
+            "🎉 Верно! Я загадал число {}.\n\nМожно сыграть ещё раз.".format(secret),
+            game_again_keyboard(),
+        )
+        reply("🎉 Угадал!")
+        return
+
+    tries_left -= 1
+    guessed_mask |= 1 << (guess - GAME_MIN)
+
+    if tries_left <= 0:
+        show(
+            "❌ Попытки закончились. Я загадал число {}.\n\nМожно попробовать снова.".format(
+                secret
+            ),
+            game_again_keyboard(),
+        )
+        reply("Попытки закончились")
+        return
+
+    hint = "больше" if secret > guess else "меньше"
+    show(
+        "❌ {} — не то. Загаданное число {}.\n\nОсталось {} {}.".format(
+            guess, hint, tries_left, tries_word(tries_left)
+        ),
+        game_keyboard(secret, tries_left, guessed_mask, round_id),
+    )
+    reply("Не угадал")
+
+
 def handle_update(update):
     """Stateless: /start asks for the password, the password itself sends files.
 
     No per-chat state is kept, so a restart or a cold start on free hosting
     does not break the flow.
     """
+    callback = update.get("callback_query")
+    if callback:
+        handle_game_callback(callback)
+        return
+
     message = update.get("message")
     if not message:
         return
@@ -294,9 +490,22 @@ def handle_update(update):
     if is_start_command(text):
         log.info("/start from %s, chat_id=%s", who, chat_id)
         try:
-            send_message(chat_id, "🔐 Введите пароль для получения файла.", message.get("message_id"))
+            send_message(
+                chat_id,
+                "🔐 Введите пароль для получения файла.\n\n"
+                "🎮 Мини-игра «Угадай число»: /game",
+                message.get("message_id"),
+            )
         except Exception as exc:
             log.warning("Prompt failed for chat_id=%s: %s", chat_id, exc)
+        return
+
+    if is_game_command(text):
+        log.info("/game from %s, chat_id=%s", who, chat_id)
+        try:
+            start_game(chat_id, message.get("message_id"))
+        except Exception as exc:
+            log.warning("Game start failed for chat_id=%s: %s", chat_id, exc)
         return
 
     if text == PASSWORD:
@@ -350,7 +559,7 @@ def run_webhook(webhook_url, port):
 
     payload = {
         "url": webhook_url.rstrip("/") + path,
-        "allowed_updates": ["message"],
+        "allowed_updates": ["message", "callback_query"],
         "drop_pending_updates": False,
     }
     if secret:
