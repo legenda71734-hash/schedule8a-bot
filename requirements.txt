@@ -1,0 +1,2 @@
+# Schedule 8A Telegram bot — no external dependencies
+# (standard library only)
